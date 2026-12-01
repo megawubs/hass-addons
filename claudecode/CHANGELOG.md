@@ -2,6 +2,61 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.3] - 2026-12-01
+
+Upstream work from robsonfelix/robsonfelix-hass-addons up to 1.2.78, except its
+`image: ghcr.io/robsonfelix/claudecode-{arch}`: this add-on keeps building locally,
+since the published upstream image lacks what this repository adds.
+
+### Fixed
+- An add-on update could ship a **stale Claude Code**. Nothing in the
+  `install-claude.sh` layer changed on a version-only bump, and with
+  `.dockerignore` the build context did not change either, so the layer cache
+  served the previous build's CLI. `ARG BUILD_VERSION` is now referenced inside
+  that `RUN`, which puts the add-on version in the layer's cache key. This
+  bites on every user's own machine, since the Supervisor builds this add-on
+  locally.
+  Reported in robsonfelix/robsonfelix-hass-addons#54
+- `auto_update_claude` could **boot-loop the add-on**. The update runs before
+  `ttyd` binds, and the Supervisor creates a new container on every start, so an
+  `npm install -g` never persisted: each boot began from the baked version
+  again. With a 10 s health grace and three 30 s checks, Home Assistant marked
+  the add-on unhealthy after ~100 s and restarted it, and the cycle repeated
+  without ever converging. Measured on a Home Assistant Green: installs of
+  65-71 s, a restart about every 84 s, six in a row. `start-period` is now 300 s
+  so the download fits, and the `ARG BUILD_VERSION` fix above makes the case
+  rare rather than merely survivable -- a fresh release bakes the current CLI,
+  so the startup update is usually a no-op the registry pre-check skips in
+  seconds. Reported in robsonfelix/robsonfelix-hass-addons#54
+
+### Added
+- `ha-ws`: a stdlib-only client for Home Assistant's WebSocket API, for the
+  calls the REST API lacks and that must not be made by editing `.storage/`
+  while HA runs (`ha-ws '{"type": "config/entity_registry/update", ...}'`, a
+  JSON file, or `-` for stdin; one reply per line). Stops at the first failed
+  command (`--keep-going` runs the rest); exit 1 = a command failed, 2 =
+  usage/connection/auth error, reported in one line. Keeps bytes that arrive
+  together with the handshake (HA's greeting can share a read with the HTTP 101
+  through the Supervisor proxy); `--timeout` is a deadline per command (default
+  300 s) that heartbeat pings and events do not extend; a close frame is
+  reported with its code and reason. `HA_WS_HOST` / `HA_WS_PORT` overrides
+  for the test, which runs it against a fake WebSocket server. With the
+  AppArmor line Python's C extensions need (`/usr/local/lib/python3*/** mr`)
+
+### Changed
+- The container reports the Home Assistant host's hostname: `host_uts: true`
+  shares the host's UTS namespace, so `hostname` inside the add-on, and the
+  machine name Claude Code reports to claude.ai for Remote Control, is the HA
+  host's name (e.g. `homeassistant`) instead of the add-on slug
+  (`d7e97e69-claudecode`). Nothing the add-on runs depends on the container
+  hostname; the AppArmor profile grants no `sys_admin`, so a process in the
+  container cannot call `sethostname()`
+- Startup re-runs `install-claude.sh` when the Claude Code baked into the image
+  does not run on the host (`claude --version` fails within 30 s). Upstream needs
+  this because its prebuilt images pick the version on CI hardware, which always
+  has AVX. Here the Supervisor builds on the host itself, so the check normally
+  finds a working CLI and does nothing; taken over to stay close to upstream
+
 ## [1.3.2] - 2026-11-07
 
 ### Fixed

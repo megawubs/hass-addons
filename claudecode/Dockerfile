@@ -98,6 +98,10 @@ COPY --from=ttyd-client /ttyd/html/dist/inline.html /usr/share/ttyd/index.html
 # SIGILL). Fix that at the hypervisor (Proxmox CPU type "host"), not here.
 # No version is hardcoded: take latest when it runs, otherwise the newest
 # release that passes a smoke test, so the add-on still builds on such hosts.
+# Since config.yaml declares `image:`, users pull this image rather than building
+# it, so this smoke test runs on CI hardware - which always has AVX and therefore
+# cannot speak for the user's CPU. The startup script re-runs this same script
+# when the baked CLI turns out not to run on the host it landed on.
 COPY stdin-runner.sh /usr/local/bin/stdin-runner.sh
 RUN chmod +x /usr/local/bin/stdin-runner.sh
 
@@ -105,7 +109,17 @@ RUN chmod +x /usr/local/bin/stdin-runner.sh
 # the npm cache and temp dirs in the SAME layer - otherwise ~100MB+ of cache
 # gets baked into the image.
 COPY install-claude.sh /usr/local/bin/install-claude.sh
+# BUILD_VERSION (passed by the Supervisor, and by the builder in CI) is
+# referenced inside the RUN so its value is part of this layer's cache key.
+# Without it nothing in this layer changes on a version-only bump -- and with
+# .dockerignore the build context does not change either -- so the layer cache
+# serves the PREVIOUS build's Claude Code and a new release ships a stale CLI.
+# Reported by @epicfailing in #54. It matters more now that config.yaml declares
+# `image:`: the resolving build happens once in CI, so one stale layer would go
+# out to everyone instead of to a single host.
+ARG BUILD_VERSION
 RUN chmod +x /usr/local/bin/install-claude.sh \
+    && echo "addon $BUILD_VERSION" > /etc/claude-code-built-for \
     && /usr/local/bin/install-claude.sh \
     && npm cache clean --force \
     && rm -rf /root/.npm /tmp/*
@@ -207,6 +221,12 @@ RUN chmod +x /usr/local/bin/playwright-mcp-launch
 COPY rootfs/usr/local/bin/claude-login-url /usr/local/bin/claude-login-url
 RUN chmod +x /usr/local/bin/claude-login-url
 
+# ha-ws: sends commands to Home Assistant's WebSocket API through the Supervisor
+# proxy (registry updates, lovelace/config/save, ... that the REST API lacks and
+# that must not be done by editing .storage/ while HA runs). Stdlib only.
+COPY rootfs/usr/local/bin/ha-ws /usr/local/bin/ha-ws
+RUN chmod +x /usr/local/bin/ha-ws
+
 # Ensure .bashrc is sourced for login shells too
 RUN echo 'source ~/.bashrc' > /root/.profile
 
@@ -217,8 +237,21 @@ ENV PATH="/root/.local/bin:/homeassistant/.claudecode/npm-global/bin:${PATH}"
 # Set working directory
 WORKDIR /homeassistant
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+# Health check.
+#
+# start-period is 300s, not 10s, because the startup chain can legitimately take
+# minutes before ttyd binds: when npm's latest is ahead of the baked CLI the
+# update downloads a ~240MB native binary first. With a 10s grace and three 30s
+# checks the add-on was marked unhealthy after ~100s and restarted -- and since
+# the Supervisor builds a NEW container every start, the install never persisted
+# and the next boot began from the baked version again. Measured on a Home
+# Assistant Green: installs of 65-71s, a restart about every 84s, six in a row,
+# never converging. Reported by @epicfailing in #54.
+#
+# The ARG BUILD_VERSION above makes this rare rather than merely survivable: a
+# fresh release now bakes the current CLI, so the startup update is usually a
+# no-op that the registry pre-check skips in seconds.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
     CMD curl -sf http://localhost:7681/ || exit 1
 
 # Startup script that reads config and persists Claude auth
@@ -262,6 +295,15 @@ CMD ["/bin/bash", "-c", "\
       echo '[WARN] On Proxmox set the VM CPU type to \"host\" (or x86-64-v3), then fully'; \
       echo '[WARN] stop and start the VM. Verify with: grep -o -m1 avx2 /proc/cpuinfo'; \
     fi; \
+  fi && \
+  if ! timeout 30 claude --version < /dev/null > /dev/null 2>&1; then \
+    echo '[WARN] The Claude Code baked into this image does not run on this host.'; \
+    echo '[WARN] The add-on ships prebuilt images, and the build-time smoke test that'; \
+    echo '[WARN] picks a version runs on a CI machine, which always has AVX - so it'; \
+    echo '[WARN] cannot see your CPU. Searching for the newest release that does run'; \
+    echo '[WARN] here; this downloads several candidates and takes a few minutes.'; \
+    echo '[WARN] It happens once per add-on update, not on every restart.'; \
+    /usr/local/bin/install-claude.sh || echo '[ERROR] No working Claude Code release found'; \
   fi && \
   BUILT_VERSION=$(cat /etc/claude-code-version 2>/dev/null || echo unknown) && \
   INSTALLED_VERSION= && \
